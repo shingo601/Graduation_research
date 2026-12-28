@@ -24,7 +24,10 @@ shared/common.pyは、先行研究に由来する関数や実装が含んでい�
 
 ## スクリプト
 
+- `scripts/evaluate_encoders.py` でモデルを1つずつ評価し、同じPR・同じ分割で識別性能を比較します。
+- `scripts/fine_tuning.py` でCodeBERTの末尾の層をファインチューニングできます。
 - `scripts/code_ensemble.py`: AIDevデータセットを用いて、MiniLM、CodeBERT、GraphCodeBERTのアンサンブルを評価
+- `shared/encoders.py` にモデルの一覧、リビジョン、埋め込み処理をまとめています。
 - `shared/common.py`: データパス、埋め込み生成用の補助関数、対照学習ヘッドの学習コードが含まれています。
 - `requirements.txt`: pythonの依存ライブラリの一覧
 
@@ -36,6 +39,48 @@ shared/common.pyは、先行研究に由来する関数や実装が含んでい�
 
 データセットはファイルサイズが大きいのか、変な圧縮ファイルに変換されたせいか、リポジトリに登録しませんでした。
 データは元の研究のReplication Package：https://figshare.com/s/6c4fb60ba3f5abf1ffdf?から習得してください。
+
+## モデル単体の比較
+
+旧 `scripts/fine_tuning_2.py` は `scripts/evaluate_encoders.py` に変更しました。
+プロジェクト直下で実行します。初回は指定したモデルをHugging Faceから取得します。
+
+```bash
+python -m pip install -r requirements.txt
+python scripts/evaluate_encoders.py --list-encoders
+
+# CodeT5-smallだけをCPUで評価
+python scripts/evaluate_encoders.py --encoder CodeT5-small
+
+# GPUで既存モデルと追加モデルを比較
+python scripts/evaluate_encoders.py --device cuda \
+    --encoder GraphCodeBERT --encoder UniXcoder --encoder CodeT5+220M
+
+# 旧スクリプトの3モデルと標準化方法で再現
+python scripts/evaluate_encoders.py --mode legacy_reproduction
+```
+
+| 指定方法 | 評価対象 |
+|---|---|
+| モデル指定なし | MiniLM、CodeBERT、GraphCodeBERT |
+| `--encoder 名前` を繰り返す | 指定したモデルを順番に評価 |
+| `--all` | 既存3モデルとUniXcoder、CodeT5-small、CodeT5+220M、CodeT5+770M、CodeReviewer、PLBART |
+
+埋め込み生成時のバッチサイズは、既定でMiniLMが128、ほかのモデルが32です。
+`--batch-size` を指定すると、選択した全モデルで指定値を使います。
+各PRの追加行の先頭4,000文字を使い、全モデルで既定の入力上限は256トークンです。
+`--max-length 512` で上限を変更できます。すべてのモデルで本体の重みは固定します。
+Encoder-Decoder型はエンコーダー側の出力を使い、パディングを除いて平均し、L2正規化します。
+CodeReviewerも追加行だけを入力します。モデルごとに教師あり対照学習のヘッドだけを学習します。
+
+層化5分割を5回繰り返し、既定の `leakage_free` では各分割の訓練データだけで標準化の統計量を計算します。
+リポジトリ単位の分割は行いません。`--mode legacy_reproduction` は旧実験と同じく分割前に全PRで標準化し、
+`results/repro_emb.npz` があれば読み込みます。`--cache` で明示した場合もPR順を検証し、256トークンのときだけ
+MiniLMの埋め込みを再利用します。先行研究の参照値との照合は旧モード・256トークン・既存3モデルに限ります。
+
+新しい結果は `results/evaluate_encoders/<実行日時>/` に保存します。
+`selected_prs.csv` は対象PR、`fold_metrics.csv` は分割ごとのF1、`summary.csv` は各モデルの平均Weighted F1とMacro F1です。
+各モデルの評価が終わるたびにCSVを更新します。過去の `results/fine_tuning_2/` はそのまま残ります。
 
 <!--
 

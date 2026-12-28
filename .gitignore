@@ -5,10 +5,15 @@ __pycache__/
 venv/
 configs/local_*.json
 
-# Generated files and other large datasets are ignored.
-# The ensemble's three required inputs are exceptions below.
+# Keep the two required Parquet inputs.
 data/*.parquet
 !data/pull_request.parquet
 !data/pr_commit_details.parquet
-results/*
-!results/extracted_features.csv
+
+# Local documents, directories and GPU files
+/docs/
+/others/
+/results/
+/tests/
+/agentag-256-20261226-202041.tar
+/agentag-gpu.sh

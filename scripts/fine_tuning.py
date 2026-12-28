@@ -43,10 +43,10 @@ class ExperimentConfig:
     max_per_agent: int = 2500
     n_splits: int = 5
     batch_size: int = 8
-    max_epochs: int = 9
-    patience: int = 2
-    warmup_head_lr: float = 3e-4
-    finetune_head_lr: float = 1e-4
+    max_epochs: int = 30
+    patience: int = 1000
+    warmup_head_lr: float = 1e-3
+    finetune_head_lr: float = 1e-3
     finetune_encoder_lr: float = 1e-5
     unfreeze_layers: int = 2
     output_csv: str = "learning_curves.csv"

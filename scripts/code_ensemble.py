@@ -26,20 +26,15 @@ from sklearn.metrics import f1_score
 from sklearn.model_selection import RepeatedStratifiedKFold, StratifiedGroupKFold
 from sklearn.preprocessing import StandardScaler
 import torch
-from transformers import AutoModel, AutoTokenizer, __version__ as transformers_version
+from transformers import __version__ as transformers_version
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.common import AGENTS, DATA, N_REP, RESULTS, SEED, added_code, cents, ci, emb, train_head
+from shared.encoders import BASELINE_ENCODERS as ENCODERS, MAX_LENGTH, encode
 
 
-ENCODERS = {
-    "MiniLM": ("sentence-transformers/all-MiniLM-L6-v2", "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"),
-    "CodeBERT": ("microsoft/codebert-base", "3b0952feddeffad0063f274080e3c23d75e7eb39"),
-    "GraphCodeBERT": ("microsoft/graphcodebert-base", "2b0488a7bb0eefc7041f1bb2cad1ab26b0da269d"),
-}
 ENSEMBLE = "Ensemble"
 CLASS_IDS = np.arange(len(AGENTS))
-MAX_LENGTH = 256
 DIMENSIONS = {"MiniLM": 384, "CodeBERT": 768, "GraphCodeBERT": 768}
 
 
@@ -81,6 +76,38 @@ def load_code_prs(max_per_agent):
     return usable, coverage
 
 
+def reproduction_metadata():
+    require_files([
+        Path(RESULTS) / "extracted_features.csv",
+        Path(DATA) / "pull_request.parquet", Path(DATA) / "pr_commit_details.parquet",
+    ])
+    eligible_ids = pd.read_csv(Path(RESULTS) / "extracted_features.csv", usecols=["pr_id"])
+    meta = pd.read_parquet(
+        Path(DATA) / "pull_request.parquet", columns=["id", "agent", "repo_id"]
+    )
+    eligible = meta[meta["id"].isin(eligible_ids["pr_id"])].reset_index(drop=True)
+    if eligible["id"].duplicated().any() or set(eligible["agent"]) != set(AGENTS):
+        raise ValueError("Eligible metadata must have unique PR IDs and exactly the five AgenTag agents.")
+    # Equivalent to build_cache's sorted groupby(...).apply(sample).index.
+    bidx = np.concatenate([
+        group.sample(min(len(group), 2500), random_state=SEED).index.to_numpy()
+        for _, group in eligible.groupby("agent", sort=True)
+    ])
+    return eligible, bidx
+
+
+def reproduction_code(eligible, bidx):
+    selected = eligible.iloc[bidx].rename(columns={"id": "pr_id"}).reset_index(drop=True)
+    details = pd.read_parquet(
+        Path(DATA) / "pr_commit_details.parquet", columns=["pr_id", "patch"],
+        filters=[("pr_id", "in", selected["pr_id"].tolist())],
+    )
+    code = details.groupby("pr_id")["patch"].apply(added_code).to_dict()
+    selected["code"] = [code.get(pr_id, "") for pr_id in selected["pr_id"]]
+    selected["eligible_index"] = bidx
+    return selected
+
+
 def load_reproduction_prs(cache_path):
     """Reconstruct run_code's PR order and reuse build_cache's MiniLM vectors."""
     if not Path(cache_path).is_file():
@@ -88,10 +115,7 @@ def load_reproduction_prs(cache_path):
             f"Reproduction cache not found: {cache_path}. "
             "Pass --cache with the original repro_emb.npz containing bidx, agent and code_bal."
         )
-    require_files([
-        cache_path, Path(RESULTS) / "extracted_features.csv",
-        Path(DATA) / "pull_request.parquet", Path(DATA) / "pr_commit_details.parquet",
-    ])
+    eligible, expected_bidx = reproduction_metadata()
     with np.load(cache_path, allow_pickle=True) as cache:
         missing = {"bidx", "agent", "code_bal"} - set(cache.files)
         if missing:
@@ -101,24 +125,12 @@ def load_reproduction_prs(cache_path):
         minilm = cache["code_bal"].copy()
         cached_ids = cache["pr_id"] if "pr_id" in cache.files else None
 
-    eligible_ids = pd.read_csv(Path(RESULTS) / "extracted_features.csv", usecols=["pr_id"])
-    meta = pd.read_parquet(
-        Path(DATA) / "pull_request.parquet", columns=["id", "agent", "repo_id"]
-    )
-    eligible = meta[meta["id"].isin(eligible_ids["pr_id"])].reset_index(drop=True)
-    if eligible["id"].duplicated().any() or set(eligible["agent"]) != set(AGENTS):
-        raise ValueError("Eligible metadata must have unique PR IDs and exactly the five AgenTag agents.")
     if not np.array_equal(eligible["agent"].to_numpy(), cached_agents):
         raise ValueError("Cache agent order does not match eligible metadata; check the data/cache snapshot.")
     if bidx.ndim != 1 or bidx.dtype.kind not in "iu":
         raise ValueError("Cache bidx must be a one-dimensional integer array.")
     if not len(bidx) or len(np.unique(bidx)) != len(bidx) or bidx.min() < 0 or bidx.max() >= len(eligible):
         raise ValueError("Cache bidx contains duplicate or out-of-range indices.")
-    # Equivalent to build_cache's sorted groupby(...).apply(sample).index.
-    expected_bidx = np.concatenate([
-        group.sample(min(len(group), 2500), random_state=SEED).index.to_numpy()
-        for _, group in eligible.groupby("agent", sort=True)
-    ])
     if not np.array_equal(bidx, expected_bidx):
         raise ValueError("Cache bidx does not match build_cache's seed-42, cap-2500 selection and order.")
     selected = eligible.iloc[bidx].rename(columns={"id": "pr_id"}).reset_index(drop=True)
@@ -137,13 +149,7 @@ def load_reproduction_prs(cache_path):
             raise ValueError("Cache pr_id does not match the selected PR IDs in order.")
         id_check = True
 
-    details = pd.read_parquet(
-        Path(DATA) / "pr_commit_details.parquet", columns=["pr_id", "patch"],
-        filters=[("pr_id", "in", selected["pr_id"].tolist())],
-    )
-    code = details.groupby("pr_id")["patch"].apply(added_code).to_dict()
-    selected["code"] = [code.get(pr_id, "") for pr_id in selected["pr_id"]]
-    selected["eligible_index"] = bidx
+    selected = reproduction_code(eligible, bidx)
     counts = selected.groupby("agent").size().reindex(AGENTS)
     coverage = pd.DataFrame({"sampled_prs": counts, "evaluated_prs": counts})
     validation = {
@@ -183,32 +189,6 @@ def repository_folds(prs, y, n_splits):
         if all(np.unique(y[test]).size == len(AGENTS) for _, test in splits):
             return splits, split_seed
     raise ValueError("Could not construct repository folds containing all five agents.")
-
-
-@torch.no_grad()
-def encode(name, texts, device, batch_size):
-    model_id, revision = ENCODERS[name]
-    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
-    model = AutoModel.from_pretrained(
-        model_id, revision=revision, use_safetensors=(name == "MiniLM")
-    ).to(device).requires_grad_(False).eval()
-    parts = []
-    for start in range(0, len(texts), batch_size):
-        batch_texts = texts[start:start + batch_size]
-        if name == "MiniLM":
-            # Match SentenceTransformer's whitespace handling in the original RQ1.
-            batch_texts = [text.strip() for text in batch_texts]
-        tokens = tokenizer(
-            batch_texts, padding=True, truncation=True, max_length=MAX_LENGTH, return_tensors="pt"
-        ).to(device)
-        hidden = model(**tokens).last_hidden_state
-        mask = tokens["attention_mask"].unsqueeze(-1)
-        pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
-        parts.append(torch.nn.functional.normalize(pooled, dim=1).cpu().numpy())
-        done = min(start + batch_size, len(texts))
-        if (start // batch_size + 1) % 50 == 0 or done == len(texts):
-            print(f"  Encoded {done:,}/{len(texts):,} PRs", flush=True)
-    return np.concatenate(parts)
 
 
 def score_folds(features, y, splits, head_steps):
@@ -499,6 +479,7 @@ def run_reproduction(args, output_dir, device, settings):
             for name, path in {
                 "code_ensemble.py": __file__,
                 "shared/common.py": Path(__file__).resolve().parents[1] / "shared/common.py",
+                "shared/encoders.py": Path(__file__).resolve().parents[1] / "shared/encoders.py",
             }.items()
         },
         "cv": {"class": "RepeatedStratifiedKFold", "n_splits": 5, "n_repeats": N_REP, "random_state": SEED},
