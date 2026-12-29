@@ -1,4 +1,4 @@
-# AgenTag の卒論
+# 卒論
 
 先行研究（AgenTag）のCode onlyに対し、出力側にアンサンブル学習機やファインチューニングなどを加えたものです
 https://arxiv.org/html/2608.00966v1
